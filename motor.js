@@ -8,6 +8,7 @@
  * O log não mostra nome, telefone nem texto de cliente: o repositório é público.
  */
 const admin = require('firebase-admin');
+const { classifica } = require('./resposta.js');
 const SA = process.env.FIREBASE_SA ? JSON.parse(process.env.FIREBASE_SA) : null;
 admin.initializeApp({ credential: admin.credential.cert(SA) });
 const db = admin.firestore();
@@ -124,8 +125,9 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
   /* 2) respostas ao lembrete: "sim" confirma, "não" libera o horário; a secretária responde.
      Vale a resposta clara mais nova. Conversa solta ("kkk", "bom dia", "deixa eu ver") NÃO encerra: a secretária continua lendo
      até aparecer um sim/não, até o horário do atendimento passar ou até 3 dias (correção de 26/11: o "não" do Iago veio depois de um "kkkk"). */
-  const ehSim = t => /^(sim|s|confirmo|confirmado|confirma|pode confirmar|ok|okay|👍|✅)(?![a-zà-ú])/.test(t);
-  const ehNao = t => /^(n[aã]o+|nao posso|não vou)(?![a-zà-ú])(?!\s+sei)/.test(t);
+  /* 01/12: entende várias formas de sim/não ("Simmm", "pode sim", "tá confirmado", "não vou conseguir", 👍...) — ver resposta.js */
+  const ehSim = t => classifica(t) === 'sim';
+  const ehNao = t => classifica(t) === 'nao';
   const pend = envia ? [
     ...(await envCol.where('tipo', '==', 'lembrete').where('resposta', '==', null).get()).docs,
     ...(await envCol.where('tipo', '==', 'lembrete').where('resposta', '==', 'outra').get()).docs,
@@ -147,7 +149,7 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
         .map(m => ({ ts: seg(m), t: String(m.text || m.content?.text || '').trim().toLowerCase() }))
         .sort((a, b) => a.ts - b.ts);
       if (!msgs.length) continue;
-      const clara = [...msgs].reverse().find(m => ehSim(m.t) || ehNao(m.t));
+      const clara = [...msgs].reverse().find(m => classifica(m.t) !== null);
       if (!clara) {
         const ult = msgs[msgs.length - 1];
         if (v.resposta !== 'outra' || v.respostaTexto !== ult.t.slice(0, 200)) await e.ref.update({ resposta: 'outra', respostaTexto: ult.t.slice(0, 200), respondidoEm: agoraISO(), avisoOutra: true });
