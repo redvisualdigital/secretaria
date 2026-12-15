@@ -205,7 +205,10 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
     const agsHoje = new Set(ags.filter(a => a.data === hoje && a.status === 'concluido').map(a => a.id));
     const cs = (await db.collection('acompanhamentos').where('tipo', '==', 'cuidados').where('feito', '==', false).get()).docs.filter(d => agsHoje.has(d.data().agendamentoId));
     await carregaClientes(cs.map(d => d.data().clienteId));
-    for (const d of cs) { const x = d.data(); const c = clientes[x.clienteId]; const sv = svcById(x.servicoId); const cuid = (sv.cuidados || '').trim(); /* combo: os cuidados e o nome são os da parte da sobrancelha (cuidadosNome) */ if (c && numeroBR(c.telefone) && cuid) fila.push({ id: 'cuid-' + d.id, tipo: 'cuidados', a: { ...x, cuidados: cuid, servicoNome: sv.cuidadosNome || x.servicoNome }, c, ref: d.ref }); }
+    for (const d of cs) { const x = d.data(); const c = clientes[x.clienteId]; const sv = svcById(x.servicoId); const cuid = (sv.cuidados || '').trim();
+      /* fotos dos cuidados (coleção cuidados_fotos, uma por documento, base64) vão logo depois do texto */
+      let fotos = []; try { fotos = (await db.collection('cuidados_fotos').where('servicoId', '==', x.servicoId).get()).docs.map(q => q.data()).filter(q => q.img).sort((p, q) => (p.ordem || 0) - (q.ordem || 0)); } catch (e) { L('erro lendo fotos dos cuidados'); }
+      /* combo: os cuidados e o nome são os da parte da sobrancelha (cuidadosNome) */ if (c && numeroBR(c.telefone) && (cuid || fotos.length)) fila.push({ id: 'cuid-' + d.id, tipo: 'cuidados', fotos, a: { ...x, cuidados: cuid || 'Estão nas fotos logo abaixo', servicoNome: sv.cuidadosNome || x.servicoNome }, c, ref: d.ref }); }
   }
 
   const envHoje = (await envCol.where('dia', '==', hoje).count().get()).data().count;
@@ -217,14 +220,18 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
     if (f.tipo === 'retorno') Object.assign(v, { data_atendimento: dExt(a.dataAtendimento), janela: entre(addDias(a.dataAtendimento, a.de || 20), addDias(a.dataAtendimento, a.ate || 30)), manter: ehSobrancelha(a.servicoNome) ? 'pra manter suas sobrancelhas lindas' : 'pra manter tudo sempre lindo' });
     const texto = monta(cfg, f.tipo, v);
     if (!liberado(c.telefone)) { L(`(teste) segurado: ${f.id}`); continue; }
-    if (DRY) { L(`DRY ${f.tipo} → ${texto}`); restante--; continue; }
+    if (DRY) { L(`DRY ${f.tipo} → ${texto}${f.fotos && f.fotos.length ? ` (+${f.fotos.length} foto(s))` : ''}`); restante--; continue; }
     try {
       const r = await uaz('/send/text', { number: numeroBR(c.telefone), text: texto, delay: 3000, track_source: 'secretaria', track_id: f.id });
       await envCol.doc(f.id).set({ tipo: f.tipo, agId: a.id || a.agendamentoId || a.agId || null, clienteId: c.id || null, chatid: r.chatid || null, msgId: r.messageid || r.id || null, texto, dia: hoje, enviadoEm: agoraISO(), enviadoTs: Math.floor(Date.now() / 1000), resposta: f.tipo === 'lembrete' ? null : 'n/a' });
       if (f.tipo === 'confirmacao') await a.ref.update({ 'wa.conf': agoraISO() });
       if (f.tipo === 'lembrete') await a.ref.update({ 'wa.lemb': agoraISO(), confEnviadaEm: `${hoje} ${agoraBR().hm}` }); /* a faixa "Confirmar horários" da agenda mostra "Mensagem enviada HH:MM" */
       if (f.tipo === 'retorno') await f.ref.update({ status: 'enviado', enviadoEm: agoraISO() });
-      if (f.tipo === 'cuidados') await f.ref.update({ feito: true, feitoEm: hoje, feitoPor: 'secretaria' });
+      if (f.tipo === 'cuidados') {
+        let i = 0; for (const ft of (f.fotos || [])) { i++;
+          try { await espera(2500); await uaz('/send/media', { number: numeroBR(c.telefone), type: 'image', file: String(ft.img).replace(/^data:[^,]*,/, ''), delay: 2000, track_source: 'secretaria', track_id: f.id + '-foto' + i }); } catch (e) { L('erro foto ' + i + ' de ' + f.id); } }
+        await f.ref.update({ feito: true, feitoEm: hoje, feitoPor: 'secretaria', fotos: (f.fotos || []).length });
+      }
       if (f.tipo === 'conflito') await f.ref.update({ avisadoEm: agoraISO() });
       L(`ENVIADO ${f.id}`); restante--;
       await espera(20000 + Math.random() * 25000);
