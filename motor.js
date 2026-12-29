@@ -1,7 +1,7 @@
 /* Secretária RedVisual · motor (v2, 24/11/2026)
  * Roda a cada ~2 min (GitHub Actions, ver workflow). Lê a agenda (Firestore) e manda mensagens pela Uazapi.
  * Tudo que a dona do negócio ajusta fica em config/secretaria (editável pela agenda, em Ajustes → Secretária):
- *   ativo, tipos{confirmacao,lembrete,retorno,cuidados,conflito}, textos{...}, teste[] (finais liberados; [] = todas),
+ *   ativo, tipos{confirmacao,lembrete,retorno,cuidados,conflito,conclusao,cancelamento,aniversario}, lembreteHoras, aniversarioHora, retornoValidade, textos{...}, teste[] (finais liberados; [] = todas),
  *   janela[ini,fim], lembreteDe, cuidadosDe, limiteDia, porRodada, endereco, linkSite, expediente.
  * Variáveis: FIREBASE_SA | UAZ_URL | UAZ_TOKEN | TESTE (só se config/secretaria não tiver "teste") | DRY_RUN=1 | FORCAR=1
  * Economia: o plano grátis do Firestore dá 50 mil leituras/dia. Cada rodada lê só o necessário (~25 leituras).
@@ -32,6 +32,9 @@ const toMin = h => { const [a, b] = String(h || '0:0').split(':'); return (+a) *
 
 /* ---------- textos ---------- */
 const nomeServ = s => String(s || 'atendimento').replace(/\s*\([^)]*\)/g, '').split(' + ').map(x => x.replace(/\s*\([^)]*\)\s*$/, '').replace(/\s*·\s*(colocação|manutenção.*)$/i, '').trim()).join(' + '); /* sem o que vem entre parênteses: "Retorno Brow Lamination", "Combo Essencial" */
+const reais = v => v == null || v === '' ? 'a combinar' : 'R$ ' + (Number(v) % 1 ? Number(v).toFixed(2).replace('.', ',') : Number(v));
+const DSL = ['domingo', 'segunda-feira', 'terça-feira', 'quarta-feira', 'quinta-feira', 'sexta-feira', 'sábado'];
+const semana = ymd => DSL[new Date(ymd + 'T12:00:00Z').getUTCDay()];
 const minusc = n => /brow|lash/i.test(n) ? n : n.charAt(0).toLowerCase() + n.slice(1);
 const primeiro = n => String(n || '').trim().split(/\s+/)[0] || '';
 const ehSobrancelha = n => /sobrancelh|design|henna|brow|lamination/i.test(String(n || ''));
@@ -43,6 +46,9 @@ const TEXTOS_PADRAO = {
   nao: 'Tudo bem, {nome}! Vou liberar esse horário. Se quiser marcar outro dia, é só escolher aqui: {link} 💗',
   retorno: 'Oii {nome}, seu último {servico} foi dia {data_atendimento} e, {manter}, o ideal é que você retorne {janela}. Vou te enviar o link pra você ver quais horários tenho disponíveis pra te atender: {link} 💗',
   cuidados: 'Oi, {nome}! Seguem os cuidados com seu {servico}:\n{cuidados}\n\nObrigada pela confiança, foi um prazer te atender! 💗 Qualquer dúvida, estou à disposição.',
+  conclusao: 'Obrigada pela visita, {nome}! Foi um prazer te atender. 💗',
+  cancelamento: 'Olá, {nome}! Seu horário de {servico} {quando} às {hora} foi cancelado. Quando quiser remarcar, é só me chamar.',
+  aniversario: 'Feliz aniversário, {nome}! 💗',
   conflito: 'Oii {nome}, que pena! O horário de {hora} do {quando} acabou de ser reservado por outra cliente. 😕 Escolhe outro horário aqui, por favor: {link} 💗',
 };
 const monta = (cfg, tipo, v) => String((cfg.textos || {})[tipo] || TEXTOS_PADRAO[tipo]).replace(/\{(\w+)\}/g, (m, k) => v[k] != null ? String(v[k]) : '').replace(/[ \t]+([.,!?])/g, '$1').replace(/[ \t]{2,}/g, ' ').trim(); /* mantém as quebras de linha (a Uazapi aceita) */
@@ -63,13 +69,14 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
   const cfg = (await cfgRef.get()).data() || {};
   cfg.tipos = cfg.tipos || {}; cfg.janela = cfg.janela || ['07:00', '23:00'];
   const TESTE = Array.isArray(cfg.teste) ? cfg.teste.map(s => digitos(s).slice(-8)).filter(Boolean) : TESTE_ENV;
-  const liberado = t => !TESTE.length || TESTE.includes(digitos(t).slice(-8));
-  const vale = tipo => (tipo === 'cuidados' || tipo === 'conflito') ? cfg.tipos[tipo] === true : cfg.tipos[tipo] !== false; /* cuidados e conflito só se ligados de propósito (conflito virou só notificação na agenda, 24/11) */
+  const liberado = t => !TESTE.length || (DRY && process.env.SIMULA === '1') || TESTE.includes(digitos(t).slice(-8));
+  const vale = tipo => (['cuidados', 'conflito', 'conclusao', 'cancelamento', 'aniversario'].includes(tipo)) ? cfg.tipos[tipo] === true : cfg.tipos[tipo] !== false; /* cuidados e conflito só se ligados de propósito (conflito virou só notificação na agenda, 24/11) */
   const log = []; const L = s => { log.push(s); console.log(s); };
   L(`[${process.env.CLIENTE || ''} ${hoje} ${hm}] mensagens=${cfg.ativo !== false ? 'ligadas' : 'desligadas'} teste=${TESTE.length ? 'sim' : 'não'} dry=${DRY}`);
   const marca = async extra => { if (!DRY) await cfgRef.set({ ultimaRodada: agoraISO(), ...(extra || {}) }, { merge: true }); };
   /* secretária desligada: as mensagens param, mas o site continua ligado à agenda (pedidos e horários livres) */
-  const envia = cfg.ativo !== false && !!TOKEN;
+  const SIMULA = DRY && process.env.SIMULA === '1'; /* só no DRY_RUN: mostra a fila mesmo desligada ou em modo teste */
+  const envia = (cfg.ativo !== false || SIMULA) && !!TOKEN;
   const dentro = FORCAR || (hm >= cfg.janela[0] && hm <= cfg.janela[1]);
 
   const geral = (await db.doc('config/geral').get()).data() || {};
@@ -113,7 +120,7 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
   /* 1) o que o site público vê: catálogo e horários ocupados (sem nome). Só grava se mudou. */
   const exp = cfg.expediente || { ini: '08:00', fim: '18:00', passo: 30, dias: [1, 2, 3, 4, 5, 6] };
   const servPub = (geral.servicos || []).filter(x => !x.ocultarSite && x.duracao && (x.profId || (x.divisao || []).length)).map(x => { const profs = (x.divisao || []).length ? x.divisao.map(d => d.profId) : [x.profId]; return { id: x.id, nome: x.nome, preco: x.preco ?? null, duracao: x.duracao, profId: x.profId || profs[0], profs, combo: profs.length > 1 }; });
-  const catalogo = { estudio: geral.estudio || '', profissionais: (geral.profissionais || []).map(x => ({ id: x.id, nome: x.nome })), servicos: servPub, expediente: exp };
+  const catalogo = { estudio: geral.estudio || '', profissionais: (geral.profissionais || []).map(x => ({ id: x.id, nome: x.nome })), servicos: servPub, expediente: exp, ...(geral.laserDatas ? { laserDatas: geral.laserDatas } : {}) };
   const ate = addDias(hoje, 45), ocup = {};
   for (const a of ags) { if (a.data > ate || ['cancelado', 'faltou'].includes(a.status)) continue; const k = a.data; (ocup[k] = ocup[k] || []).push([a.profId || '', toMin(a.hora), toMin(a.hora) + (Number(a.duracao) || 60)].join('|')); for (const d of (a.divisao || [])) if (d.profId && d.profId !== a.profId) ocup[k].push([d.profId, toMin(a.hora), toMin(a.hora) + (Number(a.duracao) || 60)].join('|')); }
   for (const b of (geral.bloqueios || [])) { if (b.data < hoje || b.data > ate) continue; (ocup[b.data] = ocup[b.data] || []).push([b.profId && b.profId !== 'todas' ? b.profId : '', b.diaTodo ? 0 : toMin(b.de), b.diaTodo ? 1440 : toMin(b.ate)].join('|')); }
@@ -181,7 +188,20 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
     if (vale('confirmacao') && a.status === 'agendado' && (String(a.criadoEm || '') >= (cfg.inicio || '') || (cfg.antigosAte && a.data <= cfg.antigosAte)) && !wa(a).conf) /* antigosAte: horários marcados antes da secretária também confirmam, só até essa data (liberação de 24/11) */ fila.push({ id: 'conf-' + a.id, tipo: 'confirmacao', a, c });
     /* quem agendou na véspera (ou no mesmo dia) acabou de receber a confirmação: não precisa de lembrete */
     const tAg = Date.parse(`${a.data}T${a.hora || '00:00'}:00-03:00`), falta = tAg - Date.now();
-    if (vale('lembrete') && a.status === 'agendado' && (FORCAR || (falta <= 24 * 3600e3 && falta > 0)) && !(diaBR(a.criadoEm) >= addDias(a.data, -1)) && !wa(a).lemb) fila.push({ id: 'lemb-' + a.id, tipo: 'lembrete', a, c });
+    if (vale('lembrete') && a.status === 'agendado' && (FORCAR || (falta <= (Number(cfg.lembreteHoras) || 24) * 3600e3 && falta > 0)) && !(diaBR(a.criadoEm) >= addDias(a.data, -1)) && !wa(a).lemb) fila.push({ id: 'lemb-' + a.id, tipo: 'lembrete', a, c });
+  }
+  /* cancelado na agenda com "Cancelar e avisar" */
+  if (vale('cancelamento')) for (const a of ags) { const c = clientes[a.clienteId]; if (a.status === 'cancelado' && a.avisarCancel === true && !wa(a).canc && c && numeroBR(c.telefone)) fila.push({ id: 'canc-' + a.id + '-' + String(a.canceladoEm || '').replace(/\D/g, '').slice(0, 14), tipo: 'cancelamento', a, c }); }
+  /* agradecimento e avaliação: sai quando ela conclui o atendimento (pago.em = hoje) */
+  if (vale('conclusao')) {
+    const cs = (await db.collection('agendamentos').where('pago.em', '==', hoje).get()).docs.map(d => ({ id: d.id, ref: d.ref, ...d.data() })).filter(a => a.status === 'concluido' && !wa(a).concl);
+    await carregaClientes(cs.map(a => a.clienteId));
+    for (const a of cs) { const c = clientes[a.clienteId]; if (c && numeroBR(c.telefone)) fila.push({ id: 'concl-' + a.id, tipo: 'conclusao', a, c }); }
+  }
+  /* aniversário: campo aniv "MM-DD"; uma vez por ano (29/02 cai em 28/02 fora do bissexto) */
+  if (vale('aniversario') && hm >= (cfg.aniversarioHora || '12:00')) {
+    const dias = [hoje.slice(5)]; if (dias[0] === '02-28' && addDias(hoje, 1).slice(5) === '03-01') dias.push('02-29');
+    for (const d of (await db.collection('clientes').where('aniv', 'in', dias).get()).docs) { const c = { id: d.id, ...d.data() }, id = `aniv-${d.id}-${hoje.slice(0, 4)}`; if (!numeroBR(c.telefone) || (await envCol.doc(id).get()).exists) continue; fila.push({ id, tipo: 'aniversario', a: {}, c }); }
   }
   /* pedidos do site que bateram com outro horário: avisa a cliente com o link */
   if (vale('conflito')) {
@@ -197,6 +217,7 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
       const r = rd.data(); const c = clientes[r.clienteId];
       if (!c || !numeroBR(c.telefone)) { if (!DRY) await rd.ref.update({ status: 'sem-telefone' }); continue; }
       if (ags.some(x => x.clienteId === r.clienteId && ['agendado', 'confirmado'].includes(x.status))) { if (!DRY) await rd.ref.update({ status: 'ja-marcou', vistoEm: agoraISO() }); L('retorno dispensado (já marcou) ' + rd.id); continue; }
+      if (cfg.retornoValidade && r.enviarEm < addDias(hoje, -cfg.retornoValidade)) { if (!DRY) await rd.ref.update({ status: 'expirado' }); L('retorno vencido ' + rd.id); continue; }
       fila.push({ id: rd.id, tipo: 'retorno', a: r, c, ref: rd.ref });
     }
   }
@@ -213,10 +234,11 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
 
   const envHoje = (await envCol.where('dia', '==', hoje).count().get()).data().count;
   let restante = Math.max(0, Math.min(cfg.porRodada || 5, (cfg.limiteDia || 20) - envHoje));
+  if (SIMULA) restante = 99;
   for (const f of fila) {
     if (restante <= 0) { L('limite atingido; o resto vai na próxima rodada'); break; }
     const a = f.a, c = f.c;
-    const v = { nome: primeiro(c.nome), servico: f.tipo === 'retorno' ? minusc(nomeServ(a.servicoNome)) : nomeServ(a.servicoNome), quando: a.data ? quando(a.data, hoje) : '', hora: a.hora || '', endereco: cfg.endereco || '', link: cfg.linkSite || '', cuidados: String(a.cuidados || '').split(/\n+/).map(x => x.trim().replace(/[.;]+$/, '')).filter(Boolean).map(x => '• ' + x).join('\n') };
+    const v = { nome: primeiro(c.nome), servico: f.tipo === 'retorno' ? minusc(nomeServ(a.servicoNome)) : nomeServ(a.servicoNome), quando: a.data ? quando(a.data, hoje) : '', hora: a.hora || '', valor: reais(a.valor), data: a.data ? ddmm(a.data).slice(0, 5) : '', dia_semana: a.data ? semana(a.data) : '', data_extenso: a.data ? `${semana(a.data)}, ${dExt(a.data)}` : '', endereco: cfg.endereco || '', link: cfg.linkSite || '', cuidados: String(a.cuidados || '').split(/\n+/).map(x => x.trim().replace(/[.;]+$/, '')).filter(Boolean).map(x => '• ' + x).join('\n') };
     if (f.tipo === 'retorno') Object.assign(v, { data_atendimento: dExt(a.dataAtendimento), janela: entre(addDias(a.dataAtendimento, a.de || 20), addDias(a.dataAtendimento, a.ate || 30)), manter: ehSobrancelha(a.servicoNome) ? 'pra manter suas sobrancelhas lindas' : 'pra manter tudo sempre lindo' });
     const texto = monta(cfg, f.tipo, v);
     if (!liberado(c.telefone)) { L(`(teste) segurado: ${f.id}`); continue; }
@@ -226,6 +248,8 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
       await envCol.doc(f.id).set({ tipo: f.tipo, agId: a.id || a.agendamentoId || a.agId || null, clienteId: c.id || null, chatid: r.chatid || null, msgId: r.messageid || r.id || null, texto, dia: hoje, enviadoEm: agoraISO(), enviadoTs: Math.floor(Date.now() / 1000), resposta: f.tipo === 'lembrete' ? null : 'n/a' });
       if (f.tipo === 'confirmacao') await a.ref.update({ 'wa.conf': agoraISO() });
       if (f.tipo === 'lembrete') await a.ref.update({ 'wa.lemb': agoraISO(), confEnviadaEm: `${hoje} ${agoraBR().hm}` }); /* a faixa "Confirmar horários" da agenda mostra "Mensagem enviada HH:MM" */
+      if (f.tipo === 'conclusao') await a.ref.update({ 'wa.concl': agoraISO() });
+      if (f.tipo === 'cancelamento') await a.ref.update({ 'wa.canc': agoraISO() });
       if (f.tipo === 'retorno') await f.ref.update({ status: 'enviado', enviadoEm: agoraISO() });
       if (f.tipo === 'cuidados') {
         let i = 0; for (const ft of (f.fotos || [])) { i++;
