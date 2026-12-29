@@ -9,6 +9,7 @@
  */
 const admin = require('firebase-admin');
 const { classifica } = require('./resposta.js');
+const { horaDoLembrete } = require('./lembrete');
 const SA = process.env.FIREBASE_SA ? JSON.parse(process.env.FIREBASE_SA) : null;
 admin.initializeApp({ credential: admin.credential.cert(SA) });
 const db = admin.firestore();
@@ -187,8 +188,7 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
     const c = clientes[a.clienteId]; if (!c || !numeroBR(c.telefone)) continue;
     if (vale('confirmacao') && a.status === 'agendado' && (String(a.criadoEm || '') >= (cfg.inicio || '') || (cfg.antigosAte && a.data <= cfg.antigosAte)) && !wa(a).conf) /* antigosAte: horários marcados antes da secretária também confirmam, só até essa data (liberação de 24/11) */ fila.push({ id: 'conf-' + a.id, tipo: 'confirmacao', a, c });
     /* quem agendou na véspera (ou no mesmo dia) acabou de receber a confirmação: não precisa de lembrete */
-    const tAg = Date.parse(`${a.data}T${a.hora || '00:00'}:00-03:00`), falta = tAg - Date.now();
-    if (vale('lembrete') && a.status === 'agendado' && (FORCAR || (falta <= (Number(cfg.lembreteHoras) || 24) * 3600e3 && falta > 0)) && !(diaBR(a.criadoEm) >= addDias(a.data, -1)) && !wa(a).lemb) fila.push({ id: 'lemb-' + a.id, tipo: 'lembrete', a, c });
+    if (vale('lembrete') && a.status === 'agendado' && (FORCAR || horaDoLembrete(a.data, a.hora, cfg, Date.now())) && !(diaBR(a.criadoEm) >= addDias(a.data, -1)) && !wa(a).lemb) fila.push({ id: 'lemb-' + a.id, tipo: 'lembrete', a, c });
   }
   /* cancelado na agenda com "Cancelar e avisar" */
   if (vale('cancelamento')) for (const a of ags) { const c = clientes[a.clienteId]; if (a.status === 'cancelado' && a.avisarCancel === true && !wa(a).canc && c && numeroBR(c.telefone)) fila.push({ id: 'canc-' + a.id + '-' + String(a.canceladoEm || '').replace(/\D/g, '').slice(0, 14), tipo: 'cancelamento', a, c }); }
