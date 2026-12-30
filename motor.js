@@ -86,6 +86,9 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
   /* clientes: só as que aparecem nesta rodada (todas só se houver pedido do site, pra achar pelo telefone) */
   const clientes = {};
   const carregaClientes = async ids => { const falta = [...new Set(ids)].filter(id => id && !clientes[id]); if (!falta.length) return; const docs = await db.getAll(...falta.map(id => db.collection('clientes').doc(id))); docs.forEach(d => { if (d.exists) clientes[d.id] = { id: d.id, ...d.data() }; }); };
+  /* profissional com manual:true (config/geral) manda as mensagens dela na mão: os horários dela ocupam a agenda, mas não disparam nada */
+  const profManual = new Set((geral.profissionais || []).filter(x => x.manual === true).map(x => x.id));
+  const semAuto = a => profManual.has(a.profId);
   const envCol = db.collection('secretaria_envios');
   const avisos = db.collection('avisos');
   const fila = [];
@@ -185,16 +188,17 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
   await carregaClientes(ags.map(a => a.clienteId));
   const wa = a => a.wa || {};
   for (const a of ags) {
+    if (semAuto(a)) continue;
     const c = clientes[a.clienteId]; if (!c || !numeroBR(c.telefone)) continue;
     if (vale('confirmacao') && a.status === 'agendado' && (String(a.criadoEm || '') >= (cfg.inicio || '') || (cfg.antigosAte && a.data <= cfg.antigosAte)) && !wa(a).conf) /* antigosAte: horários marcados antes da secretária também confirmam, só até essa data (liberação de 24/11) */ fila.push({ id: 'conf-' + a.id, tipo: 'confirmacao', a, c });
     /* quem agendou na véspera (ou no mesmo dia) acabou de receber a confirmação: não precisa de lembrete */
     if (vale('lembrete') && a.status === 'agendado' && (FORCAR || horaDoLembrete(a.data, a.hora, cfg, Date.now())) && !(diaBR(a.criadoEm) >= addDias(a.data, -1)) && !wa(a).lemb) fila.push({ id: 'lemb-' + a.id, tipo: 'lembrete', a, c });
   }
   /* cancelado na agenda com "Cancelar e avisar" */
-  if (vale('cancelamento')) for (const a of ags) { const c = clientes[a.clienteId]; if (a.status === 'cancelado' && a.avisarCancel === true && !wa(a).canc && c && numeroBR(c.telefone)) fila.push({ id: 'canc-' + a.id + '-' + String(a.canceladoEm || '').replace(/\D/g, '').slice(0, 14), tipo: 'cancelamento', a, c }); }
+  if (vale('cancelamento')) for (const a of ags) { if (semAuto(a)) continue; const c = clientes[a.clienteId]; if (a.status === 'cancelado' && a.avisarCancel === true && !wa(a).canc && c && numeroBR(c.telefone)) fila.push({ id: 'canc-' + a.id + '-' + String(a.canceladoEm || '').replace(/\D/g, '').slice(0, 14), tipo: 'cancelamento', a, c }); }
   /* agradecimento e avaliação: sai quando ela conclui o atendimento (pago.em = hoje) */
   if (vale('conclusao')) {
-    const cs = (await db.collection('agendamentos').where('pago.em', '==', hoje).get()).docs.map(d => ({ id: d.id, ref: d.ref, ...d.data() })).filter(a => a.status === 'concluido' && !wa(a).concl);
+    const cs = (await db.collection('agendamentos').where('pago.em', '==', hoje).get()).docs.map(d => ({ id: d.id, ref: d.ref, ...d.data() })).filter(a => a.status === 'concluido' && !wa(a).concl && !semAuto(a));
     await carregaClientes(cs.map(a => a.clienteId));
     for (const a of cs) { const c = clientes[a.clienteId]; if (c && numeroBR(c.telefone)) fila.push({ id: 'concl-' + a.id, tipo: 'conclusao', a, c }); }
   }
@@ -216,14 +220,14 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
     for (const rd of rets) {
       const r = rd.data(); const c = clientes[r.clienteId];
       if (!c || !numeroBR(c.telefone)) { if (!DRY) await rd.ref.update({ status: 'sem-telefone' }); continue; }
-      if (ags.some(x => x.clienteId === r.clienteId && ['agendado', 'confirmado'].includes(x.status))) { if (!DRY) await rd.ref.update({ status: 'ja-marcou', vistoEm: agoraISO() }); L('retorno dispensado (já marcou) ' + rd.id); continue; }
+      if (ags.some(x => !semAuto(x) && x.clienteId === r.clienteId && ['agendado', 'confirmado'].includes(x.status))) { if (!DRY) await rd.ref.update({ status: 'ja-marcou', vistoEm: agoraISO() }); L('retorno dispensado (já marcou) ' + rd.id); continue; }
       if (cfg.retornoValidade && r.enviarEm < addDias(hoje, -cfg.retornoValidade)) { if (!DRY) await rd.ref.update({ status: 'expirado' }); L('retorno vencido ' + rd.id); continue; }
       fila.push({ id: rd.id, tipo: 'retorno', a: r, c, ref: rd.ref });
     }
   }
   /* cuidados no dia seguinte ao atendimento (desligado até a Lyslie ligar) */
   if (vale('cuidados') && hm >= (cfg.cuidadosDe || '09:00')) {
-    const agsHoje = new Set(ags.filter(a => a.data === hoje && a.status === 'concluido').map(a => a.id));
+    const agsHoje = new Set(ags.filter(a => a.data === hoje && a.status === 'concluido' && !semAuto(a)).map(a => a.id));
     const cs = (await db.collection('acompanhamentos').where('tipo', '==', 'cuidados').where('feito', '==', false).get()).docs.filter(d => agsHoje.has(d.data().agendamentoId));
     await carregaClientes(cs.map(d => d.data().clienteId));
     for (const d of cs) { const x = d.data(); const c = clientes[x.clienteId]; const sv = svcById(x.servicoId); const cuid = (sv.cuidados || '').trim();
