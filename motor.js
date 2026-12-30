@@ -50,6 +50,7 @@ const TEXTOS_PADRAO = {
   conclusao: 'Obrigada pela visita, {nome}! Foi um prazer te atender. 💗',
   cancelamento: 'Olá, {nome}! Seu horário de {servico} {quando} às {hora} foi cancelado. Quando quiser remarcar, é só me chamar.',
   aniversario: 'Feliz aniversário, {nome}! 💗',
+  cartao: 'Oii {nome}, segue seu cartão fidelidade! {cartao} 💗',
   conflito: 'Oii {nome}, que pena! O horário de {hora} do {quando} acabou de ser reservado por outra cliente. 😕 Escolhe outro horário aqui, por favor: {link} 💗',
 };
 const monta = (cfg, tipo, v) => String((cfg.textos || {})[tipo] || TEXTOS_PADRAO[tipo]).replace(/\{(\w+)\}/g, (m, k) => v[k] != null ? String(v[k]) : '').replace(/[ \t]+([.,!?])/g, '$1').replace(/[ \t]{2,}/g, ' ').trim(); /* mantém as quebras de linha (a Uazapi aceita) */
@@ -63,6 +64,12 @@ async function uaz(path, body) {
 }
 const espera = ms => new Promise(r => setTimeout(r, ms));
 
+/* PDF do cartão fidelidade: só carrega as bibliotecas se alguém for receber */
+async function montaPdf(d) {
+  const fs = require('fs'), p = f => fs.readFileSync(__dirname + '/cartao/' + f), { montaCartao } = require('./cartao/cartao');
+  return Buffer.from(await montaCartao(require('pdf-lib'), require('@pdf-lib/fontkit'), { titulo: p('Cinzel-400.ttf'), tituloB: p('Cinzel-600.ttf'), texto: p('Figtree-400.ttf'), textoB: p('Figtree-600.ttf'), emblema: p('emblema.png') }, d));
+}
+
 /* ---------- motor ---------- */
 (async () => {
   const { ymd: hoje, hm } = agoraBR();
@@ -71,7 +78,7 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
   cfg.tipos = cfg.tipos || {}; cfg.janela = cfg.janela || ['07:00', '23:00'];
   const TESTE = Array.isArray(cfg.teste) ? cfg.teste.map(s => digitos(s).slice(-8)).filter(Boolean) : TESTE_ENV;
   const liberado = t => !TESTE.length || (DRY && process.env.SIMULA === '1') || TESTE.includes(digitos(t).slice(-8));
-  const vale = tipo => (['cuidados', 'conflito', 'conclusao', 'cancelamento', 'aniversario'].includes(tipo)) ? cfg.tipos[tipo] === true : cfg.tipos[tipo] !== false; /* cuidados e conflito só se ligados de propósito (conflito virou só notificação na agenda, 24/11) */
+  const vale = tipo => (['cuidados', 'conflito', 'conclusao', 'cancelamento', 'aniversario', 'cartao'].includes(tipo)) ? cfg.tipos[tipo] === true : cfg.tipos[tipo] !== false; /* cuidados e conflito só se ligados de propósito (conflito virou só notificação na agenda, 24/11) */
   const log = []; const L = s => { log.push(s); console.log(s); };
   L(`[${process.env.CLIENTE || ''} ${hoje} ${hm}] mensagens=${cfg.ativo !== false ? 'ligadas' : 'desligadas'} teste=${TESTE.length ? 'sim' : 'não'} dry=${DRY}`);
   const marca = async extra => { if (!DRY) await cfgRef.set({ ultimaRodada: agoraISO(), ...(extra || {}) }, { merge: true }); };
@@ -236,6 +243,16 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
       /* combo: os cuidados e o nome são os da parte da sobrancelha (cuidadosNome) */ if (c && numeroBR(c.telefone) && (cuid || fotos.length)) fila.push({ id: 'cuid-' + d.id, tipo: 'cuidados', fotos, a: { ...x, cuidados: cuid || 'Estão nas fotos logo abaixo', servicoNome: sv.cuidadosNome || x.servicoNome }, c, ref: d.ref }); }
   }
 
+  /* cartão fidelidade em PDF, logo depois de concluir (Essence Glam, 30/12). A conta e o desenho são os mesmos da agenda: pasta cartao/ */
+  if (vale('cartao')) try {
+    const C = require('./cartao/regra');
+    const cs = (await db.collection('agendamentos').where('pago.em', '==', hoje).get()).docs.map(d => ({ id: d.id, ref: d.ref, ...d.data() })).filter(a => a.status === 'concluido' && a.data >= C.INICIO && !wa(a).cartao && !semAuto(a) && (a.premioCartao || Object.keys(C.colunasDe(a, svcById)).length));
+    await carregaClientes(cs.map(a => a.clienteId));
+    for (const a of cs) { const c = clientes[a.clienteId]; if (!c || !numeroBR(c.telefone)) continue;
+      const todos = (await db.collection('agendamentos').where('clienteId', '==', a.clienteId).get()).docs.map(d => ({ id: d.id, ...d.data() }));
+      const card = C.cartaoDe(todos, svcById); fila.push({ id: 'cartao-' + a.id, tipo: 'cartao', a, c, cartao: C.frase(card, a, svcById), pdf: await montaPdf(C.paraPdf(card, c.nome, a.data)) }); }
+  } catch (e) { L('erro cartão ' + (e && e.message)); }
+
   const envHoje = (await envCol.where('dia', '==', hoje).count().get()).data().count;
   let restante = Math.max(0, Math.min(cfg.porRodada || 5, (cfg.limiteDia || 20) - envHoje));
   if (SIMULA) restante = 99;
@@ -243,15 +260,18 @@ const espera = ms => new Promise(r => setTimeout(r, ms));
     if (restante <= 0) { L('limite atingido; o resto vai na próxima rodada'); break; }
     const a = f.a, c = f.c;
     const v = { nome: primeiro(c.nome), servico: f.tipo === 'retorno' ? minusc(nomeServ(a.servicoNome)) : nomeServ(a.servicoNome), quando: a.data ? quando(a.data, hoje) : '', hora: a.hora || '', valor: reais(a.valor), data: a.data ? ddmm(a.data).slice(0, 5) : '', dia_semana: a.data ? semana(a.data) : '', data_extenso: a.data ? `${semana(a.data)}, ${dExt(a.data)}` : '', endereco: cfg.endereco || '', link: cfg.linkSite || '', cuidados: String(a.cuidados || '').split(/\n+/).map(x => x.trim().replace(/[.;]+$/, '')).filter(Boolean).map(x => '• ' + x).join('\n') };
+    if (f.tipo === 'cartao') v.cartao = f.cartao;
     if (f.tipo === 'retorno') Object.assign(v, { data_atendimento: dExt(a.dataAtendimento), janela: entre(addDias(a.dataAtendimento, a.de || 20), addDias(a.dataAtendimento, a.ate || 30)), manter: ehSobrancelha(a.servicoNome) ? 'pra manter suas sobrancelhas lindas' : 'pra manter tudo sempre lindo' });
     const texto = monta(cfg, f.tipo, v);
     if (!liberado(c.telefone)) { L(`(teste) segurado: ${f.id}`); continue; }
-    if (DRY) { L(`DRY ${f.tipo} → ${texto}${f.fotos && f.fotos.length ? ` (+${f.fotos.length} foto(s))` : ''}`); restante--; continue; }
+    if (DRY) { L(`DRY ${f.tipo} → ${texto}${f.fotos && f.fotos.length ? ` (+${f.fotos.length} foto(s))` : ''}${f.pdf ? ` (+PDF ${Math.round(f.pdf.length / 1024)} KB)` : ''}`); restante--; continue; }
     try {
-      const r = await uaz('/send/text', { number: numeroBR(c.telefone), text: texto, delay: 3000, track_source: 'secretaria', track_id: f.id });
+      const r = f.pdf ? await uaz('/send/media', { number: numeroBR(c.telefone), type: 'document', file: f.pdf.toString('base64'), docName: 'Cartão fidelidade Essence Glam.pdf', mimetype: 'application/pdf', text: texto, delay: 3000, track_source: 'secretaria', track_id: f.id })
+        : await uaz('/send/text', { number: numeroBR(c.telefone), text: texto, delay: 3000, track_source: 'secretaria', track_id: f.id });
       await envCol.doc(f.id).set({ tipo: f.tipo, agId: a.id || a.agendamentoId || a.agId || null, clienteId: c.id || null, chatid: r.chatid || null, msgId: r.messageid || r.id || null, texto, dia: hoje, enviadoEm: agoraISO(), enviadoTs: Math.floor(Date.now() / 1000), resposta: f.tipo === 'lembrete' ? null : 'n/a' });
       if (f.tipo === 'confirmacao') await a.ref.update({ 'wa.conf': agoraISO() });
       if (f.tipo === 'lembrete') await a.ref.update({ 'wa.lemb': agoraISO(), confEnviadaEm: `${hoje} ${agoraBR().hm}` }); /* a faixa "Confirmar horários" da agenda mostra "Mensagem enviada HH:MM" */
+      if (f.tipo === 'cartao') await a.ref.update({ 'wa.cartao': agoraISO() });
       if (f.tipo === 'conclusao') await a.ref.update({ 'wa.concl': agoraISO() });
       if (f.tipo === 'cancelamento') await a.ref.update({ 'wa.canc': agoraISO() });
       if (f.tipo === 'retorno') await f.ref.update({ status: 'enviado', enviadoEm: agoraISO() });
