@@ -64,6 +64,7 @@ async function uaz(path, body) {
 }
 const espera = ms => new Promise(r => setTimeout(r, ms));
 
+const enviaPdf = (number, text, pdf, id) => uaz('/send/media', { number, type: 'document', file: pdf.toString('base64'), docName: 'Cartão fidelidade Essence Glam.pdf', mimetype: 'application/pdf', text, delay: 3000, track_source: 'secretaria', track_id: id });
 /* PDF do cartão fidelidade: só carrega as bibliotecas se alguém for receber */
 async function montaPdf(d) {
   const fs = require('fs'), p = f => fs.readFileSync(__dirname + '/cartao/' + f), { montaCartao } = require('./cartao/cartao');
@@ -188,6 +189,13 @@ async function montaPdf(d) {
     } catch (err) { L('erro resposta'); }
   }
 
+  /* teste do cartão: config/secretaria.cartaoTeste = {para, texto, pdf:{...}}. Sai uma vez só (o pedido é apagado antes do envio) e guarda o resultado */
+  if (cfg.cartaoTeste && !DRY && TOKEN) {
+    const t = cfg.cartaoTeste; await cfgRef.update({ cartaoTeste: null });
+    try { const r = await enviaPdf(numeroBR(t.para), t.texto, await montaPdf(t.pdf), 'cartao-teste'); await cfgRef.update({ cartaoTesteRes: { ok: true, em: agoraISO(), msgId: r.messageid || r.id || null, tipo: r.messageType || null } }); L('teste do cartão enviado'); }
+    catch (e) { await cfgRef.update({ cartaoTesteRes: { ok: false, em: agoraISO(), erro: String(e && e.message).slice(0, 300) } }); L('erro no teste do cartão'); }
+  }
+
   if (!envia) { await marca(extraCfg); L('mensagens desligadas'); return; }
   if (!dentro) { await marca(extraCfg); L('fora do horário de envio'); return; }
 
@@ -266,7 +274,7 @@ async function montaPdf(d) {
     if (!liberado(c.telefone)) { L(`(teste) segurado: ${f.id}`); continue; }
     if (DRY) { L(`DRY ${f.tipo} → ${texto}${f.fotos && f.fotos.length ? ` (+${f.fotos.length} foto(s))` : ''}${f.pdf ? ` (+PDF ${Math.round(f.pdf.length / 1024)} KB)` : ''}`); restante--; continue; }
     try {
-      const r = f.pdf ? await uaz('/send/media', { number: numeroBR(c.telefone), type: 'document', file: f.pdf.toString('base64'), docName: 'Cartão fidelidade Essence Glam.pdf', mimetype: 'application/pdf', text: texto, delay: 3000, track_source: 'secretaria', track_id: f.id })
+      const r = f.pdf ? await enviaPdf(numeroBR(c.telefone), texto, f.pdf, f.id)
         : await uaz('/send/text', { number: numeroBR(c.telefone), text: texto, delay: 3000, track_source: 'secretaria', track_id: f.id });
       await envCol.doc(f.id).set({ tipo: f.tipo, agId: a.id || a.agendamentoId || a.agId || null, clienteId: c.id || null, chatid: r.chatid || null, msgId: r.messageid || r.id || null, texto, dia: hoje, enviadoEm: agoraISO(), enviadoTs: Math.floor(Date.now() / 1000), resposta: f.tipo === 'lembrete' ? null : 'n/a' });
       if (f.tipo === 'confirmacao') await a.ref.update({ 'wa.conf': agoraISO() });
