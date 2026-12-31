@@ -2,7 +2,7 @@
    Nada é gravado como "carimbo": tudo sai dos atendimentos concluídos. Reabriu ou cancelou, o carimbo some; não tem como duplicar.
    Só o uso do presente é gravado, no próprio horário: premioCartao = { cilios:true } e/ou { sobrancelhas:true }. */
 (function (raiz) {
-  const R = { META: 5, INICIO: '2026-12-30', BONUS_DE: '2026-12-30', BONUS_ATE: '2027-01-09', CILIOS: 'p-geovana', SOBRANCELHAS: 'p-lyslie' };
+  const R = { META: 5, INICIO: '2027-01-01', BONUS_DE: '2026-12-30', BONUS_ATE: '2027-01-09', CILIOS: 'p-geovana', SOBRANCELHAS: 'p-lyslie' };
   const COLS = ['cilios', 'sobrancelhas'];
   const diaBR = iso => { const t = new Date(iso || NaN).getTime(); return isNaN(t) ? '' : new Date(t - 3 * 3600e3).toISOString().slice(0, 10); };
   /* sobrancelha: design, henna e brow. Buço, maquiagem, penteado, curso e o retorno gratuito do brow não carimbam */
